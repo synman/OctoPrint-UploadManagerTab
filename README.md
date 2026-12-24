@@ -84,7 +84,7 @@ the OctoPrint under test cannot run, such as the storage selector on 1.11, shows
 
 - `UMT_BASE` is the URL of the OctoPrint instance under test.
 - `UMT_RIG` is the folder that holds a text file named `apikey` with that instance's API key.
-- The probe creates test files and folders, changes settings and restores them, so point it at a test instance, never a printer in use.
+- The probe creates test files, folders, a group and two users, and sets this plugin's settings to the defaults for the run. It removes what it made and puts your settings back at the end, also after an error, Ctrl-C or `SIGTERM`. Anything it could not remove shows as a `FAIL cleanup` line. A file or folder that already has one of its names is used as it is and left alone. Point it at a test instance, never a printer in use.
 - `UMT_ONLY` (optional) is a comma list of check numbers to run.
 
 The probe prints one PASS, FAIL or SKIP line per check, plus a SKIP line for each part it could not run, and

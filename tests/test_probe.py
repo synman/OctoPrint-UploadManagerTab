@@ -16,6 +16,7 @@ import pytest
 PROBE = Path(__file__).with_name("uploadmanagertab-probe.py")
 CHECK_NAMES = next(ast.literal_eval(n.value) for n in ast.parse(PROBE.read_text()).body
                    if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "CHECK_NAMES" for t in n.targets))
+TIMEOUT = 600  # a run takes about 35 s, and over 150 s on a busy machine
 pytestmark = [
     pytest.mark.skipif(not (os.environ.get("UMT_BASE") and os.environ.get("UMT_RIG")),
                        reason="set both UMT_BASE and UMT_RIG to run the live probe"),
@@ -26,8 +27,21 @@ pytestmark = [
 @pytest.fixture(scope="module")
 def probe():
     env = {k: v for k, v in os.environ.items() if k != "UMT_ONLY"}
-    proc = subprocess.run([sys.executable, str(PROBE)], env=env, capture_output=True, text=True, timeout=180)
-    return proc.returncode, proc.stdout.splitlines(), proc.stderr
+    proc = subprocess.Popen([sys.executable, str(PROBE)], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=TIMEOUT)
+    except BaseException as exc:
+        proc.terminate()  # the probe removes what it made on SIGTERM; a kill would leave it on the server
+        try:
+            out, err = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = "", "the probe did not stop within 60 s of SIGTERM, so its files may still be on the server"
+        if not isinstance(exc, subprocess.TimeoutExpired):
+            raise
+        out += f"\nFAIL harness took over {TIMEOUT} s"
+    return proc.wait(), out.splitlines(), err
 
 
 @pytest.mark.parametrize("num", sorted(CHECK_NAMES))

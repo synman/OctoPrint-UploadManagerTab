@@ -8,25 +8,31 @@ Environment:
 
 Speed: checks are jobs run in parallel, each with its own browser. Each job uses fresh browser
 contexts, so localStorage is never shared. Plugin settings reach the page through a per-context
-response rewrite of GET /api/settings, so the probe changes no server settings while it runs.
+response rewrite of GET /api/settings. The plugin's own server settings are set to the defaults for
+the run and put back after it.
 Settings that change during a check go through the page's own observables. Requests the plugin
 does not need (webcam, third-party hosts) are aborted. Waits are on conditions, not on time.
 
 Output: one PASS or FAIL line per numbered check, SKIP lines for checks that do not apply, and
 TIME lines with each job's wall-clock time. Exits non-zero on any FAIL.
+
+Clean up: everything the probe makes is noted before it is made, and removed at the end, after an error
+and after Ctrl-C or SIGTERM. What was on the server before is never written over or removed.
 """
 import itertools
 import json
 import os
 import re
 import secrets
+import signal
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import partial
-from multiprocessing import get_context
+from multiprocessing import active_children, get_context
 from urllib.parse import urlencode
 
 from playwright.sync_api import sync_playwright
@@ -62,6 +68,8 @@ RUN = uuid.uuid4().hex[:6]
 created_files = []
 created_dirs = []
 created_lock = __import__("threading").Lock()
+undo = []  # (label, call) for all else this run changes; run last first, after the files
+CLEANUP_FAILS = []
 ALL_ERRORS = []
 PROC_ERRORS = []  # errors from the pages this worker process has closed; returned with each job
 
@@ -103,46 +111,63 @@ def upload(folder, name, size=4):
         f"filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
     ).encode()
     body = head + (b"G28\n" * size)[:size] + f"\r\n--{boundary}--\r\n".encode()
-    api("POST", "/api/files/local", raw=(body, f"multipart/form-data; boundary={boundary}"))
     with created_lock:
         created_files.append(f"{folder}/{name}" if folder else name)
+    api("POST", "/api/files/local", raw=(body, f"multipart/form-data; boundary={boundary}"))
 
 
 def mkdir(name):
     body = urlencode({"foldername": name}).encode()
-    api("POST", "/api/files/local", raw=(body, "application/x-www-form-urlencoded"))
     with created_lock:
         created_dirs.append(name)
+    api("POST", "/api/files/local", raw=(body, "application/x-www-form-urlencoded"))
+
+
+def delete(path):
+    """Already gone is fine. Any other error is the caller's to report."""
+    try:
+        api("DELETE", path)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
 
 
 def remove(rel):
-    try:
-        api("DELETE", "/api/files/local/" + rel)
-    except Exception:
-        pass
+    delete("/api/files/local/" + rel)
 
 
 def build_fixtures():
-    """One batch: the fewest bulk files that still overflow, plus the named fixtures."""
-    existing = [f["name"] for f in api("GET", "/api/files/local")["files"] if f["name"] != "@eaDir"]
+    """One batch: the fewest bulk files that still overflow, plus the named fixtures.
+    A name that is already on the server is used as it is, so it is never written over or removed."""
+    have = {path.casefold() for path in local_tree()}
+    files, dirs = ["test.gcode", "bench.gcode"], ["@eaDir", "umtdir"]
     # Rows already on the rig count toward the overflow, so the bulk count depends on them.
-    bulk = max(0, ROWS_TARGET - len(existing) - 3)  # 3 = test.gcode, bench.gcode, umtdir
-    jobs_up = [("", "test.gcode"), ("", "bench.gcode")]
-    jobs_up += [("", f"umt_bulk_{i:02d}.gcode") for i in range(1, bulk + 1)]
+    rows = {path for path in have if "/" not in path} | {"test.gcode", "bench.gcode", "umtdir"}
+    free = (n for n in (f"umt_bulk_{i:02d}.gcode" for i in itertools.count(1)) if n not in have)
+    files += itertools.islice(free, max(0, ROWS_TARGET - len(rows - {"@eadir"})))
     with ThreadPoolExecutor(16) as ex:
-        futures = [ex.submit(upload, f, n) for f, n in jobs_up]
-        futures += [ex.submit(mkdir, "@eaDir"), ex.submit(mkdir, "umtdir")]
+        futures = [ex.submit(upload, "", n) for n in files if n.casefold() not in have]
+        futures += [ex.submit(mkdir, n) for n in dirs if n.casefold() not in have]
         for fut in futures:
             fut.result()
-    upload("umtdir", "umt_inner.gcode")
-    names = [f["name"] for f in api("GET", "/api/files/local")["files"]]
-    return "@eaDir" in names and "umtdir" in names
+    if "umtdir/umt_inner.gcode" not in have:
+        upload("umtdir", "umt_inner.gcode")
+    return {*files, *dirs, "umtdir/umt_inner.gcode"} <= set(local_tree())
 
 
-def remove_fixtures():
+def clean_up():
+    """Removes the files and folders, then undoes the rest. One failure never stops the others."""
+    def attempt(label, call):
+        try:
+            call()
+        except Exception as exc:
+            CLEANUP_FAILS.append(f"{label} {type(exc).__name__}: {exc}")
+
     with ThreadPoolExecutor(16) as ex:
-        list(ex.map(remove, reversed(created_files)))
-        list(ex.map(remove, reversed(created_dirs)))
+        list(ex.map(lambda rel: attempt(rel, partial(remove, rel)), reversed(created_files)))
+        list(ex.map(lambda rel: attempt(rel, partial(remove, rel)), reversed(created_dirs)))
+    for label, call in reversed(undo):
+        attempt(label, call)
 
 
 # ---------- page wrapper ----------
@@ -669,8 +694,7 @@ def job_startup_race(rec, browser):
     p.close()
 
 
-def job_deleted_and_corrupt(rec, browser):
-    gone = f"umtgone{RUN}"
+def job_deleted_and_corrupt(rec, browser, gone):
     mkdir(gone)
     p = P(browser)
     p.start()
@@ -884,7 +908,6 @@ SIZE_A, SIZE_B = 64, 200
 SD_DIR = os.path.join(RIG, "basedir", "virtualSd")
 DEST_SELECT = "selectPath" if MULTI else "select"
 SKIPPED = {}  # check number -> SKIP text, for a check that does not apply to this rig
-CLEANUP_FAILS = []
 DROP_JS = """([sel, name, size, drop]) => {
     const file = new File([new Uint8Array(size)], name, {type: "application/octet-stream"});
     const dt = new DataTransfer();
@@ -905,7 +928,11 @@ DROP_JS = """([sel, name, size, drop]) => {
 }"""
 BUTTON_JS = """(t) => { const b = document.querySelector('#plugin_uploadmanager_dialog [title="' + t + '"]');
     return b ? b.classList.contains('disabled') : null; }"""
-CLICK_BUTTON_JS = """(t) => { document.querySelector('#plugin_uploadmanager_dialog [title="' + t + '"]').click(); }"""
+# Bootstrap marks a dialog as shown in the same call that opens it, so there is nothing to wait for.
+CLICK_OPENS_JS = """(t) => { const open = () => $('.modal').filter((i, m) => ($(m).data('modal') || {}).isShown).length;
+    const before = open();
+    document.querySelector('#plugin_uploadmanager_dialog [title="' + t + '"]').click();
+    return open() > before; }"""
 STORAGE_BUTTONS = f"[...document.querySelectorAll('{DIALOG} [data-test-id=\"storage-selector\"] button')]"
 STORAGE_KEYS_JS = f"() => [...new Set({STORAGE_BUTTONS}.map(b => ko.dataFor(b).key))]"
 CLICK_STORAGE_JS = f"(k) => {{ {STORAGE_BUTTONS}.find(x => ko.dataFor(x).key === k).click(); }}"
@@ -953,15 +980,6 @@ SELECTED_NAME_JS = (f"(n) => [...document.querySelectorAll('{DIALOG} tbody tr.in
                     "tr.textContent.indexOf(n) >= 0 || !!tr.querySelector('[title=\"' + n + '\"]'))")
 
 
-def click_opens_dialog(p, title):
-    """Clicks a toolbar button and says whether that opened a dialog, whichever one. Bootstrap marks a
-    dialog as shown in the same call that opens it, so there is nothing to wait for."""
-    count = "() => $('.modal').filter((i, m) => ($(m).data('modal') || {}).isShown).length"
-    before = p.eval(count)
-    p.eval(CLICK_BUTTON_JS, title)
-    return p.eval(count) > before
-
-
 def row_locator(p, name):
     """The row that holds name, by its text or its title, resolved when used (never by index)."""
     rows = p.page.locator(f"{DIALOG} tbody tr")
@@ -982,8 +1000,21 @@ def select_row(p, name, tries=5):
     return False
 
 
-def button_state(p, title):
-    return p.eval(BUTTON_JS, title)
+def with_row(p, name, js, arg, tries=5):
+    """Runs js(arg) in the same page step that sees the row selected. A listing refresh clears the selection,
+    and most buttons are disabled without one, so a reading taken after that would prove nothing.
+    None when the row never stayed selected."""
+    for _ in range(tries):
+        if select_row(p, name):
+            got = p.eval(f"([n, a]) => ({SELECTED_NAME_JS})(n) ? {{v: ({js})(a)}} : null", [name, arg])
+            if got:
+                return got["v"]
+    return None
+
+
+def button_state(p, title, row):
+    """True when the button is disabled with row selected."""
+    return with_row(p, row, BUTTON_JS, title)
 
 
 def login(p, user, pw):
@@ -1026,9 +1057,8 @@ def drop_zone(p):
     return "#drop_locally" if p.eval("() => !!document.getElementById('drop_locally')") else "#drop"
 
 
-def job_drop(rec, browser):
+def job_drop(rec, browser, name):
     """A dropped file shows at once, with the overlay lit on dragenter and dark after the drop."""
-    name = f"umt_drop_{uuid.uuid4().hex[:8]}.gcode"
     size = 333
     p = P(browser)
     try:
@@ -1043,7 +1073,6 @@ def job_drop(rec, browser):
                f"API size for {name}: {entry.get('size') if entry else 'not listed'}, dropped {size}")
     finally:
         p.close()
-        remove(name)
 
 
 def job_sd_storage(rec, browser, sd):
@@ -1057,10 +1086,9 @@ def job_sd_storage(rec, browser, sd):
             rec.ok(wait_rows(p, f"r.some(x => x.name === {nm}) && r.some(x => x.name === 'test.gcode')", 20000),
                    "SD file not listed beside the local files at root")
             rec.ok(select_row(p, name), "SD row did not become selected")
-            rec.ok(button_state(p, "Copy to...") is True, "Copy not disabled with the SD file selected")
-            rec.ok(button_state(p, "Move to...") is True, "Move not disabled with the SD file selected")
-            select_row(p, "test.gcode")
-            rec.ok(button_state(p, "Copy to...") is False, "Copy stayed disabled for a local file")
+            rec.ok(button_state(p, "Copy to...", name) is True, "Copy not disabled with the SD file selected")
+            rec.ok(button_state(p, "Move to...", name) is True, "Move not disabled with the SD file selected")
+            rec.ok(button_state(p, "Copy to...", "test.gcode") is False, "Copy stayed disabled for a local file")
             printer = None
         else:
             keys = p.eval(STORAGE_KEYS_JS)
@@ -1097,7 +1125,7 @@ def job_copy_move(rec, browser, a, b, dest):
         rec.ok(wait_names(p, f"n.includes({json.dumps(a)}) && n.includes({json.dumps(b)}) && n.includes({json.dumps(dest)})",
                           timeout=20000), "fixtures not listed in the tab")
         # Check 13 says a readonly user's click opens no dialog. This is the same click by the admin.
-        rec.ok(click_opens_dialog(p, "Create Folder"), "Create Folder opened no dialog for the admin")
+        rec.ok(p.eval(CLICK_OPENS_JS, "Create Folder"), "Create Folder opened no dialog for the admin")
         p.eval("() => $('.modal.in').modal('hide')")
         rec.ok(p.wait_js("() => document.querySelectorAll('.modal-backdrop').length === 0"),
                "the Create Folder dialog did not close")
@@ -1135,17 +1163,17 @@ def job_limited_readonly(rec, browser, user, pw):
         rec.ok(select_row(p, "test.gcode"), "test.gcode row did not become selected")
         # Rename and Remove are guarded in code too, so the class is the whole assertion for them.
         for title in ["Rename...", "Remove..."]:
-            rec.ok(button_state(p, title) is True, f"{title} not disabled for the readonly user")
+            rec.ok(button_state(p, title, "test.gcode") is True, f"{title} not disabled for the readonly user")
         # Create Folder is bound to isUser(), which any logged-in user passes, so it is not asserted disabled.
         # Its handler checks the upload permission, so a click must open no dialog.
-        rec.ok(not click_opens_dialog(p, "Create Folder"), "Create Folder opened a dialog for the readonly user")
+        rec.ok(not p.eval(CLICK_OPENS_JS, "Create Folder"), "Create Folder opened a dialog for the readonly user")
         # Copy and Move: the class on both versions. On 2.0 a click must open no dialog too; on 1.11 the
         # handler has no permission check, so a click there does open the dialog and is not asserted.
         for title in ["Copy to...", "Move to..."]:
-            rec.ok(button_state(p, title) is True, f"{title} not disabled for the readonly user")
+            rec.ok(button_state(p, title, "test.gcode") is True, f"{title} not disabled for the readonly user")
             if MULTI:
-                rec.ok(not click_opens_dialog(p, title), f"{title} opened a dialog for the readonly user")
-        rec.ok(button_state(p, "Download") is False, "Download disabled for the readonly user")
+                rec.ok(with_row(p, "test.gcode", CLICK_OPENS_JS, title) is False, f"{title} opened a dialog for the readonly user")
+        rec.ok(button_state(p, "Download", "test.gcode") is False, "Download disabled for the readonly user")
         rec.ok(not p.eval(DROP_JS, [drop_zone(p), "umt_never.gcode", 1, False])["shown"],
                "drop overlay shown to the readonly user when a file is dragged in")
     finally:
@@ -1188,37 +1216,31 @@ def unlist_sd(prefix, disk):
         raise RuntimeError(f"the SD listing still has {prefix} after the refresh")
 
 
+def sd_ready():
+    try:
+        return api("GET", "/api/printer/sd").get("ready") and os.path.isdir(SD_DIR)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:  # OctoPrint's answer when SD support is off
+            raise
+        return False
+
+
 def build_sd_fixture():
     """Writes one gcode file with a random umt prefix to the rig's virtual SD and refreshes.
     None, with a SKIP, when no SD card is ready."""
-    if not api("GET", "/api/printer/sd").get("ready") or not os.path.isdir(SD_DIR):
+    if not sd_ready():
         SKIPPED[11] = "11 SD storage: no SD card is ready on this rig"
         return None
     prefix = f"umt{uuid.uuid4().hex[:3]}"
     disk = os.path.join(SD_DIR, f"{prefix}_sdcard.gcode")
-    with open(disk, "wb") as fh:
+    with open(disk, "xb") as fh:
+        undo.append((f"sd file {disk}", partial(unlist_sd, prefix, disk)))
         fh.write(b"G28\n")
-    try:
-        api("POST", "/api/printer/sd", {"command": "refresh"})
-        if not wait_api(lambda: bool(sd_listed(prefix)), 30):
-            raise RuntimeError(f"the SD file written by the probe never listed under {prefix}")
-        entry = sd_listed(prefix)[0]
-    except Exception:
-        try:
-            unlist_sd(prefix, disk)
-        except Exception as exc:
-            CLEANUP_FAILS.append(f"sd unlist after a failed build {type(exc).__name__}")
-        raise
-    return {"name": entry["name"], "origin": entry["origin"], "prefix": prefix, "disk": disk}
-
-
-def remove_sd(fx):
-    if not fx:
-        return
-    try:
-        unlist_sd(fx["prefix"], fx["disk"])
-    except Exception as exc:
-        CLEANUP_FAILS.append(f"sd unlist {type(exc).__name__}: {exc}")
+    api("POST", "/api/printer/sd", {"command": "refresh"})
+    if not wait_api(lambda: bool(sd_listed(prefix)), 30):
+        raise RuntimeError(f"the SD file written by the probe never listed under {prefix}")
+    entry = sd_listed(prefix)[0]
+    return {"name": entry["name"], "origin": entry["origin"], "prefix": prefix}
 
 
 def build_copymove_fixture():
@@ -1236,42 +1258,24 @@ def build_copymove_fixture():
 def build_user_fixture():
     """A group with only STATUS and SETTINGS_READ, a readonly user and a user in that group."""
     r = uuid.uuid4().hex[:8]
-    fx = {"group": None, "users": []}
-    try:
-        fx["group"] = f"umtnofiles{r}"
-        api("POST", "/api/access/groups", {"key": fx["group"], "name": fx["group"], "description": "umt probe",
-                                           "permissions": ["STATUS", "SETTINGS_READ"], "subgroups": [],
-                                           "default": False})
-        ro = (f"umtro{r}", secrets.token_urlsafe(16))
-        api("POST", "/api/access/users", {"name": ro[0], "password": ro[1], "active": True, "groups": ["readonly"]})
-        fx["users"].append(ro[0])
-        nf = (f"umtnf{r}", secrets.token_urlsafe(16))
-        api("POST", "/api/access/users", {"name": nf[0], "password": nf[1], "active": True, "groups": [fx["group"]]})
-        fx["users"].append(nf[0])
-    except Exception:
-        remove_users(fx)
-        raise
-    fx["ro"], fx["nf"] = ro, nf
+    group = f"umtnofiles{r}"
+    undo.append((f"group {group}", partial(delete, f"/api/access/groups/{group}")))
+    api("POST", "/api/access/groups", {"key": group, "name": group, "description": "umt probe",
+                                       "permissions": ["STATUS", "SETTINGS_READ"], "subgroups": [],
+                                       "default": False})
+    fx = {}
+    for key, name, member_of in (("ro", f"umtro{r}", "readonly"), ("nf", f"umtnf{r}", group)):
+        fx[key] = (name, secrets.token_urlsafe(16))
+        undo.append((f"user {name}", partial(delete, f"/api/access/users/{name}")))
+        api("POST", "/api/access/users", {"name": name, "password": fx[key][1], "active": True,
+                                          "groups": [member_of]})
     return fx
 
 
-def remove_users(fx):
-    if not fx:
-        return
-    for user in fx["users"]:
-        try:
-            api("DELETE", f"/api/access/users/{user}")
-        except Exception as exc:
-            CLEANUP_FAILS.append(f"user delete {type(exc).__name__}")
-    if fx["group"]:
-        try:
-            api("DELETE", f"/api/access/groups/{fx['group']}")
-        except Exception as exc:
-            CLEANUP_FAILS.append(f"group delete {type(exc).__name__}")
-
-
-def build_server_jobs(sd, cm, users):
-    jobs = [(10, "10 drag and drop", job_drop)]
+def build_server_jobs(drop, sd, cm, users):
+    jobs = []
+    if drop is not None:
+        jobs.append((10, "10 drag and drop", partial(job_drop, name=drop)))
     if sd is not None:
         jobs.append((11, "11 SD storage", partial(job_sd_storage, sd=sd)))
     if cm is not None:
@@ -1283,25 +1287,22 @@ def build_server_jobs(sd, cm, users):
 
 
 def run_server_checks(wanted):
-    """Builds only the fixtures a wanted check needs, runs the jobs, and removes what it built."""
+    """Builds only the fixtures a wanted check needs and runs the jobs. clean_up removes them."""
     def want(num):
         return wanted is None or num in wanted
 
+    drop = f"umt_drop_{uuid.uuid4().hex[:8]}.gcode" if want(10) else None
+    if drop:
+        created_files.append(drop)
     sd = build_sd_fixture() if want(11) else None
-    try:
-        cm = build_copymove_fixture() if want(12) else None
-        users = build_user_fixture() if want(13) else None
-        try:
-            jobs = [j for j in build_server_jobs(sd, cm, users) if want(j[0])]
-            if not jobs:
-                return []
-            # One worker: a refresh from one job re-renders rows and clears the selection of another.
-            with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as ex:
-                return list(ex.map(run_job, jobs))
-        finally:
-            remove_users(users)
-    finally:
-        remove_sd(sd)
+    cm = build_copymove_fixture() if want(12) else None
+    users = build_user_fixture() if want(13) else None
+    jobs = build_server_jobs(drop, sd, cm, users)
+    if not jobs:
+        return []
+    # One worker: a refresh from one job re-renders rows and clears the selection of another.
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as ex:
+        return list(ex.map(run_job, jobs))
 
 
 # ---------- driver ----------
@@ -1337,6 +1338,8 @@ def run_job(job):
 
 def build_jobs():
     combos = list(itertools.product([True, False], repeat=3))
+    gone = f"umtgone{RUN}"
+    created_dirs.append(gone)
     return [
         (1, "1 panel", job_panel),
         (2, "2 fill horizontal", job_fill_horizontal),
@@ -1350,7 +1353,7 @@ def build_jobs():
         (5, "5 remember view", partial(job_unavailable_storage, path="")),
         (5, "5 remember view", job_restore_basic),
         (5, "5 remember view", job_startup_race),
-        (5, "5 remember view", job_deleted_and_corrupt),
+        (5, "5 remember view", partial(job_deleted_and_corrupt, gone=gone)),
         (5, "5 remember view", job_corrupt_key),
         (5, "5 remember view", job_remember_off_at_load),
         (5, "5 remember view", job_remember_off_reload),
@@ -1381,6 +1384,8 @@ def main():
     results = []
     failures = 0
     try:
+        saved = api("GET", "/api/settings")["plugins"]["uploadmanagertab"]
+        undo.append(("plugin settings", partial(set_settings, {k: saved[k] for k in DEFAULTS})))
         set_settings(DEFAULTS)
         if not build_fixtures():
             print("FAIL setup-fixtures server does not list the fixtures", flush=True)
@@ -1389,7 +1394,11 @@ def main():
         jobs = [j for j in build_jobs() if wanted is None or j[0] in wanted]
         with ProcessPoolExecutor(max_workers=WORKERS, mp_context=get_context("spawn")) as ex:
             results = list(ex.map(run_job, jobs))
-        results += run_server_checks(wanted)
+        try:
+            results += run_server_checks(wanted)
+        except Exception as exc:
+            print(f"FAIL checks 10 to 13 did not run: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+            failures += 1
         ALL_ERRORS.extend(err for rec in results for err in rec.errors)
         by_num = {}
         for rec in results:
@@ -1420,26 +1429,40 @@ def main():
             for idx, rec in enumerate(recs):
                 print(f"TIME   job {idx + 1} {rec.elapsed:.1f}s", flush=True)
     finally:
-        try:
-            set_settings(DEFAULTS)
-        except Exception as exc:
-            print(f"FAIL restore-defaults {type(exc).__name__}", flush=True)
-            failures += 1
-        remove_fixtures()
+        for sig in STOP_SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)  # a second stop must not cut the clean up short
+        clean_up()
+        for err in CLEANUP_FAILS:
+            print(f"FAIL cleanup {err}", flush=True)
         for pw in _BROWSERS:
             try:
                 pw.stop()
             except Exception:
                 pass
         print(f"TIME total {time.time() - T0:.1f}s", flush=True)
-    for err in CLEANUP_FAILS:
-        print(f"FAIL cleanup {err}", flush=True)
     return failures + len(CLEANUP_FAILS)
 
 
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+def on_stop(_signum, _frame):
+    """Ends the workers first, because leaving their pool waits for them, then unwinds main to its clean up."""
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    for child in active_children():
+        child.terminate()
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    for stop_signal in STOP_SIGNALS:
+        signal.signal(stop_signal, on_stop)
     try:
         failed = main()
+    except KeyboardInterrupt:
+        print("FAIL harness stopped by a signal", flush=True)
+        failed = 1
     except Exception as exc:
         print(f"FAIL harness {type(exc).__name__}: {str(exc)[:300]}", flush=True)
         failed = 1
