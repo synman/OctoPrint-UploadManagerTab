@@ -84,6 +84,13 @@ UMT_BASE=http://127.0.0.1:5000 UMT_RIG=<folder holding an apikey file> python3 t
 
 The probe prints one PASS or FAIL line per check and exits non-zero on any FAIL.
 
+Checks 10 to 13 change files or users on the rig, so they run after checks 1 to 9.
+
+- Check 10 (drag and drop) drops a file on the drop zone and removes it afterwards. It needs nothing else.
+- Check 11 (SD storage) needs a virtual printer with a ready SD card and the rig's `basedir/virtualSd` folder. It writes one file there and removes it. Without them the check prints SKIP.
+- Check 12 (copy and move) creates two files and a folder at the root and removes them afterwards.
+- Check 13 (limited users) creates one group and two users and removes them afterwards.
+
 To build an installable zip, run `python3 -m py_compile octoprint_uploadmanagertab/*.py setup.py`
 and then zip the repository, excluding `.git`, under one top folder.
 

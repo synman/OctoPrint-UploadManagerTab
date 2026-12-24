@@ -19,6 +19,7 @@ import itertools
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.request
@@ -91,7 +92,7 @@ def set_settings(values):
     api("POST", "/api/settings", {"plugins": {"uploadmanagertab": values}})
 
 
-def upload(folder, name):
+def upload(folder, name, size=4):
     boundary = "umtprobe" + uuid.uuid4().hex
     folder_part = (
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{folder}\r\n"
@@ -101,7 +102,7 @@ def upload(folder, name):
         f"{folder_part}--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
         f"filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
     ).encode()
-    body = head + b"G28\n" + f"\r\n--{boundary}--\r\n".encode()
+    body = head + (b"G28\n" * size)[:size] + f"\r\n--{boundary}--\r\n".encode()
     api("POST", "/api/files/local", raw=(body, f"multipart/form-data; boundary={boundary}"))
     with created_lock:
         created_files.append(f"{folder}/{name}" if folder else name)
@@ -257,8 +258,8 @@ def names(p):
     return p.eval(f"() => {NAMES_JS}")
 
 
-def wait_names(p, cond):
-    return p.wait_js(f"() => {{ const n = {NAMES_JS}; return ({cond}); }}")
+def wait_names(p, cond, timeout=8000):
+    return p.wait_js(f"() => {{ const n = {NAMES_JS}; return ({cond}); }}", timeout=timeout)
 
 
 def names_now(p, cond):
@@ -877,6 +878,432 @@ def job_live_apply(rec, browser):
     p.close()
 
 
+# ---------- checks 10 to 13: they change files or users, so they run after checks 1 to 9 ----------
+
+SIZE_A, SIZE_B = 64, 200
+SD_DIR = os.path.join(RIG, "basedir", "virtualSd")
+DEST_SELECT = "selectPath" if MULTI else "select"
+SKIPPED = {}  # check number -> SKIP text, for a check that does not apply to this rig
+CLEANUP_FAILS = []
+DROP_JS = """([sel, name, size, drop]) => {
+    const file = new File([new Uint8Array(size)], name, {type: "application/octet-stream"});
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    // A script-made item has no file entry, so Chromium's uploader would read nothing. Give the item
+    // the entry a real drop carries (isFile, file()), so the uploader reads the same File.
+    Object.defineProperty(dt, "items", {value: [{kind: "file", type: file.type, getAsFile: () => file,
+        webkitGetAsEntry: () => ({isFile: true, isDirectory: false, name: name, file: ok => ok(file)})}]});
+    const zone = document.querySelector(sel);
+    const overlay = document.getElementById("drop_overlay");
+    zone.dispatchEvent(new DragEvent("dragenter", {bubbles: true, cancelable: true, dataTransfer: dt}));
+    // The overlay is display: none until it is entered, so what a user sees is the class and the style together.
+    const shown = overlay.classList.contains("in") && getComputedStyle(overlay).display !== "none";
+    if (!drop) return {shown: shown};
+    zone.dispatchEvent(new DragEvent("dragover", {bubbles: true, cancelable: true, dataTransfer: dt}));
+    zone.dispatchEvent(new DragEvent("drop", {bubbles: true, cancelable: true, dataTransfer: dt}));
+    return {shown: shown, hidden: !overlay.classList.contains("in")};
+}"""
+BUTTON_JS = """(t) => { const b = document.querySelector('#plugin_uploadmanager_dialog [title="' + t + '"]');
+    return b ? b.classList.contains('disabled') : null; }"""
+CLICK_BUTTON_JS = """(t) => { document.querySelector('#plugin_uploadmanager_dialog [title="' + t + '"]').click(); }"""
+STORAGE_BUTTONS = f"[...document.querySelectorAll('{DIALOG} [data-test-id=\"storage-selector\"] button')]"
+STORAGE_KEYS_JS = f"() => [...new Set({STORAGE_BUTTONS}.map(b => ko.dataFor(b).key))]"
+CLICK_STORAGE_JS = f"(k) => {{ {STORAGE_BUTTONS}.find(x => ko.dataFor(x).key === k).click(); }}"
+BINDING_JS = "() => !!ko.dataFor(document.getElementById('plugin_uploadmanager_dialog'))"
+# The rows as the view model holds them: name and origin come from the listing, not from the display text.
+ROWS = (f"[...document.querySelectorAll('{DIALOG} tbody tr')].map(tr => ko.dataFor(tr))"
+        ".filter(d => d && d.origin !== undefined).map(d => ({name: d.name, origin: d.origin}))")
+
+
+def wait_api(cond, timeout=30.0):
+    """Polls the server's own answer until cond holds or the timeout passes."""
+    deadline = time.time() + timeout
+    while not cond():
+        if time.time() > deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
+def local_tree():
+    """Every local file and folder by path, recursive, so a folder's children are visible too."""
+    out = {}
+
+    def walk(entries, prefix):
+        for e in entries:
+            path = e.get("path") or prefix + e["name"]
+            out[path] = e
+            if e.get("children"):
+                walk(e["children"], path + "/")
+
+    walk(api("GET", "/api/files/local?recursive=true")["files"], "")
+    return out
+
+
+def rows_now(p, cond):
+    """Predicate on the view model's rows now; r is the list of {name, origin}."""
+    return p.eval(f"() => {{ const r = {ROWS}; return ({cond}); }}")
+
+
+def wait_rows(p, cond, timeout=8000):
+    return p.wait_js(f"() => {{ const r = {ROWS}; return ({cond}); }}", timeout=timeout)
+
+
+SELECTED_NAME_JS = (f"(n) => [...document.querySelectorAll('{DIALOG} tbody tr.info')].some(tr => "
+                    "tr.textContent.indexOf(n) >= 0 || !!tr.querySelector('[title=\"' + n + '\"]'))")
+
+
+def click_opens_dialog(p, title):
+    """Clicks a toolbar button and says whether that opened a dialog, whichever one. Bootstrap marks a
+    dialog as shown in the same call that opens it, so there is nothing to wait for."""
+    count = "() => $('.modal').filter((i, m) => ($(m).data('modal') || {}).isShown).length"
+    before = p.eval(count)
+    p.eval(CLICK_BUTTON_JS, title)
+    return p.eval(count) > before
+
+
+def row_locator(p, name):
+    """The row that holds name, by its text or its title, resolved when used (never by index)."""
+    rows = p.page.locator(f"{DIALOG} tbody tr")
+    return rows.filter(has_text=name).or_(rows.filter(has=p.page.locator(f'[title="{name}"]'))).first
+
+
+def select_row(p, name, tries=5):
+    """Selects the row named name. Returns at once if it is already selected, since a second click clears it."""
+    for _ in range(tries):
+        if p.eval(SELECTED_NAME_JS, name):
+            return True
+        row_locator(p, name).click()
+        try:
+            p.page.wait_for_function(SELECTED_NAME_JS, arg=name, timeout=1500)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def button_state(p, title):
+    return p.eval(BUTTON_JS, title)
+
+
+def login(p, user, pw):
+    """Logs the browser context in as user. The login page sets a CSRF cookie that the POST must echo."""
+    p.ctx.request.get(BASE + "/")
+    csrf = next((c["value"] for c in p.ctx.cookies(BASE) if c["name"].startswith("csrf_token")), "")
+    headers = {"Content-Type": "application/json", "X-CSRF-Token": csrf, "Cookie": f"csrf_token={csrf}"}
+    resp = p.ctx.request.post(BASE + "/api/login", data=json.dumps({"user": user, "pass": pw}), headers=headers)
+    if not resp.ok:
+        raise RuntimeError(f"login as the probe user failed with HTTP {resp.status}")
+
+
+def transfer(rec, p, button, src, dest, done):
+    """Copy or move one selected row to a folder through the dialog, then wait for the server to agree."""
+    # One step: select the row, click the button, the dialog visible within 2 s. Repeated up to 5 times.
+    for _ in range(5):
+        if not select_row(p, src, tries=1):
+            continue
+        p.page.click(f"{DIALOG} [title='{button}']")
+        try:
+            p.page.wait_for_selector("#plugin_uploadmanager_copymove", state="visible", timeout=2000)
+            break
+        except Exception:
+            continue
+    else:
+        rec.ok(False, f"{button}: {src} never selected with the dialog opening, 5 tries")
+        return
+    rec.ok(p.eval(f"() => $('{TAB}').is(':visible') && $('#plugin_uploadmanager_copymove').is(':visible')"),
+           f"{button}: dialog did not open over the docked tab")
+    p.page.select_option(f"#plugin_uploadmanager_copymove [data-id='{DEST_SELECT}']", value="/" + dest)
+    p.page.click("#plugin_uploadmanager_copymove [data-id='proceed']")
+    rec.ok(p.wait_js("() => !$('#plugin_uploadmanager_copymove').is(':visible')"),
+           f"{button}: dialog did not close after Continue")
+    rec.ok(wait_api(done), f"{button}: the server does not show the result")
+    rec.ok(p.wait_js("() => document.querySelectorAll('.modal-backdrop').length === 0", timeout=20000),
+           f"{button}: a modal backdrop is left after the progress dialog")
+
+
+def drop_zone(p):
+    return "#drop_locally" if p.eval("() => !!document.getElementById('drop_locally')") else "#drop"
+
+
+def job_drop(rec, browser):
+    """A dropped file shows at once, with the overlay lit on dragenter and dark after the drop."""
+    name = f"umt_drop_{uuid.uuid4().hex[:8]}.gcode"
+    size = 333
+    p = P(browser)
+    try:
+        p.start()
+        state = p.eval(DROP_JS, [drop_zone(p), name, size, True])
+        rec.ok(state["shown"], "drop overlay did not show on dragenter")
+        rec.ok(state["hidden"], "drop overlay still showing after the drop")
+        rec.ok(wait_rows(p, f"r.some(x => x.name === {json.dumps(name)})", 30000),
+               f"{name} did not appear in the tab after the drop")
+        entry = local_tree().get(name)
+        rec.ok(entry is not None and entry.get("size") == size,
+               f"API size for {name}: {entry.get('size') if entry else 'not listed'}, dropped {size}")
+    finally:
+        p.close()
+        remove(name)
+
+
+def job_sd_storage(rec, browser, sd):
+    """The SD file is listed as a printer row; Copy and Move refuse it; the hide pattern drops it."""
+    name = sd["name"]
+    nm = json.dumps(name)
+    p = P(browser)
+    try:
+        p.start()
+        if not MULTI:
+            rec.ok(wait_rows(p, f"r.some(x => x.name === {nm}) && r.some(x => x.name === 'test.gcode')", 20000),
+                   "SD file not listed beside the local files at root")
+            rec.ok(select_row(p, name), "SD row did not become selected")
+            rec.ok(button_state(p, "Copy to...") is True, "Copy not disabled with the SD file selected")
+            rec.ok(button_state(p, "Move to...") is True, "Move not disabled with the SD file selected")
+            select_row(p, "test.gcode")
+            rec.ok(button_state(p, "Copy to...") is False, "Copy stayed disabled for a local file")
+            printer = None
+        else:
+            keys = p.eval(STORAGE_KEYS_JS)
+            printers = [k for k in keys if k != "local"]
+            rec.ok(len(printers) == 1, f"expected one printer storage, found {keys}")
+            if len(printers) != 1:
+                return
+            printer = printers[0]
+            p.eval(CLICK_STORAGE_JS, printer)
+            rec.ok(wait_rows(p, f"r.some(x => x.name === {nm}) && !r.some(x => x.name === 'test.gcode')", 20000),
+                   "printer storage did not show the SD file alone")
+            rec.ok(stored_obj(p).get("storage") == printer, f"saved storage: {stored_obj(p).get('storage')!r}")
+        set_live(p, "hide_pattern", sd["prefix"] + "*")
+        rec.ok(rows_now(p, f"!r.some(x => x.name === {nm})"), "the prefix pattern did not hide the SD file live")
+        set_live(p, "hide_pattern", DEFAULTS["hide_pattern"])
+        rec.ok(wait_rows(p, f"r.some(x => x.name === {nm})"), "the default pattern did not bring the SD file back")
+        if MULTI:
+            p.reload()
+            rec.ok(wait_rows(p, f"r.some(x => x.name === {nm}) && !r.some(x => x.name === 'test.gcode')", 20000),
+                   "reload did not restore the printer storage")
+            rec.ok(stored_obj(p).get("storage") == printer, f"reload saved storage: {stored_obj(p).get('storage')!r}")
+            p.eval(CLICK_STORAGE_JS, "local")
+            rec.ok(wait_rows(p, f"r.some(x => x.name === 'test.gcode') && !r.some(x => x.name === {nm})", 20000),
+                   "local storage did not show test.gcode alone")
+    finally:
+        p.close()
+
+
+def job_copy_move(rec, browser, a, b, dest):
+    """Copy and Move through the page: the dialog docks over the tab and the server agrees on sizes."""
+    p = P(browser)
+    try:
+        p.start()
+        rec.ok(wait_names(p, f"n.includes({json.dumps(a)}) && n.includes({json.dumps(b)}) && n.includes({json.dumps(dest)})",
+                          timeout=20000), "fixtures not listed in the tab")
+        # Check 13 says a readonly user's click opens no dialog. This is the same click by the admin.
+        rec.ok(click_opens_dialog(p, "Create Folder"), "Create Folder opened no dialog for the admin")
+        p.eval("() => $('.modal.in').modal('hide')")
+        rec.ok(p.wait_js("() => document.querySelectorAll('.modal-backdrop').length === 0"),
+               "the Create Folder dialog did not close")
+        transfer(rec, p, "Copy to...", a, dest,
+                 lambda: local_tree().get(a, {}).get("size") == SIZE_A
+                 and local_tree().get(f"{dest}/{a}", {}).get("size") == SIZE_A)
+        tree = local_tree()
+        rec.ok(tree.get(a, {}).get("size") == SIZE_A, f"copy: source at root is {tree.get(a, {}).get('size')}")
+        rec.ok(tree.get(f"{dest}/{a}", {}).get("size") == SIZE_A, "copy: destination missing the file or its size")
+        rec.ok(wait_names(p, f"n.includes({json.dumps(a)})", timeout=20000), "copy: row missing at root")
+        rec.ok(enter_folder(p, dest), "copy: destination folder did not open")
+        rec.ok(wait_names(p, f"n.includes({json.dumps(a)})", timeout=20000), "copy: row missing in the folder")
+        rec.ok(click_back(p), "copy: Back did not return to root")
+        transfer(rec, p, "Move to...", b, dest,
+                 lambda: local_tree().get(b) is None
+                 and local_tree().get(f"{dest}/{b}", {}).get("size") == SIZE_B)
+        tree = local_tree()
+        rec.ok(tree.get(b) is None, "move: source still at root")
+        rec.ok(tree.get(f"{dest}/{b}", {}).get("size") == SIZE_B, "move: destination missing the file or its size")
+        rec.ok(wait_names(p, f"!n.includes({json.dumps(b)})", timeout=20000), "move: row still at root")
+        rec.ok(enter_folder(p, dest), "move: destination folder did not open")
+        rec.ok(wait_names(p, f"n.includes({json.dumps(b)})", timeout=20000), "move: row missing in the folder")
+    finally:
+        p.close()
+
+
+def job_limited_readonly(rec, browser, user, pw):
+    """A readonly user lists the files, and no control that writes works."""
+    p = P(browser)
+    try:
+        login(p, user, pw)
+        p.start()
+        rec.ok(p.eval(f"() => {VM_JS}.loginState.username()") == user, "page is not logged in as the limited user")
+        rec.ok(wait_names(p, "n.includes('test.gcode')", timeout=20000), "readonly user does not list test.gcode")
+        rec.ok(select_row(p, "test.gcode"), "test.gcode row did not become selected")
+        # Rename and Remove are guarded in code too, so the class is the whole assertion for them.
+        for title in ["Rename...", "Remove..."]:
+            rec.ok(button_state(p, title) is True, f"{title} not disabled for the readonly user")
+        # Create Folder is bound to isUser(), which any logged-in user passes, so it is not asserted disabled.
+        # Its handler checks the upload permission, so a click must open no dialog.
+        rec.ok(not click_opens_dialog(p, "Create Folder"), "Create Folder opened a dialog for the readonly user")
+        # Copy and Move: the class on both versions. On 2.0 a click must open no dialog too; on 1.11 the
+        # handler has no permission check, so a click there does open the dialog and is not asserted.
+        for title in ["Copy to...", "Move to..."]:
+            rec.ok(button_state(p, title) is True, f"{title} not disabled for the readonly user")
+            if MULTI:
+                rec.ok(not click_opens_dialog(p, title), f"{title} opened a dialog for the readonly user")
+        rec.ok(button_state(p, "Download") is False, "Download disabled for the readonly user")
+        rec.ok(not p.eval(DROP_JS, [drop_zone(p), "umt_never.gcode", 1, False])["shown"],
+               "drop overlay shown to the readonly user when a file is dragged in")
+    finally:
+        p.close()
+
+
+def job_limited_nofiles(rec, browser, user, pw):
+    """A user without file permissions gets a docked, empty dialog and no plugin error."""
+    p = P(browser)
+    try:
+        login(p, user, pw)
+        p.page.goto(BASE + "/", wait_until="domcontentloaded")
+        p.open_tab(rows=False)
+        p.wait_js(BINDING_JS)
+        p.page.wait_for_load_state("networkidle", timeout=30000)
+        rec.ok(p.eval(f"() => {VM_JS}.loginState.username()") == user, "page is not logged in as the limited user")
+        rec.ok(p.eval("() => { const d = $('#plugin_uploadmanager_dialog');"
+                      " return d.hasClass('uploadmanagertab-docked') && d.closest('#tab_plugin_uploadmanagertab').length === 1"
+                      " && d.is(':visible'); }"), "dialog is not docked and visible in the tab")
+        rec.ok(p.eval(f"() => document.querySelectorAll('{DIALOG} tbody td.title').length === 0"),
+               "file rows shown without file permissions")
+        rec.ok(not p.errs, f"plugin errors: {p.errs[:2]}")
+    finally:
+        p.close()
+
+
+def sd_listed(prefix):
+    """The SD entries whose listed name starts with prefix. The prefix is random, so no other file has it."""
+    return [f for f in api("GET", "/api/files")["files"]
+            if f["name"].startswith(prefix) and f.get("origin") != "local"]
+
+
+def unlist_sd(prefix, disk):
+    """Removes the disk file this run wrote, posts a refresh, and waits until no listing has the prefix.
+    Never a DELETE for an SD file: the virtual printer's short names are by scan order, not by this run."""
+    if os.path.exists(disk):
+        os.remove(disk)
+    api("POST", "/api/printer/sd", {"command": "refresh"})
+    if not wait_api(lambda: not sd_listed(prefix), 30):
+        raise RuntimeError(f"the SD listing still has {prefix} after the refresh")
+
+
+def build_sd_fixture():
+    """Writes one gcode file with a random umt prefix to the rig's virtual SD and refreshes.
+    None, with a SKIP, when no SD card is ready."""
+    if not api("GET", "/api/printer/sd").get("ready") or not os.path.isdir(SD_DIR):
+        SKIPPED[11] = "11 SD storage: no SD card is ready on this rig"
+        return None
+    prefix = f"umt{uuid.uuid4().hex[:3]}"
+    disk = os.path.join(SD_DIR, f"{prefix}_sdcard.gcode")
+    with open(disk, "wb") as fh:
+        fh.write(b"G28\n")
+    try:
+        api("POST", "/api/printer/sd", {"command": "refresh"})
+        if not wait_api(lambda: bool(sd_listed(prefix)), 30):
+            raise RuntimeError(f"the SD file written by the probe never listed under {prefix}")
+        entry = sd_listed(prefix)[0]
+    except Exception:
+        try:
+            unlist_sd(prefix, disk)
+        except Exception as exc:
+            CLEANUP_FAILS.append(f"sd unlist after a failed build {type(exc).__name__}")
+        raise
+    return {"name": entry["name"], "origin": entry["origin"], "prefix": prefix, "disk": disk}
+
+
+def remove_sd(fx):
+    if not fx:
+        return
+    try:
+        unlist_sd(fx["prefix"], fx["disk"])
+    except Exception as exc:
+        CLEANUP_FAILS.append(f"sd unlist {type(exc).__name__}: {exc}")
+
+
+def build_copymove_fixture():
+    """Two root files of different sizes and an empty folder. The copies in the folder are removed too."""
+    r = uuid.uuid4().hex[:8]
+    a, b, dest = f"umtcopy_a_{r}.gcode", f"umtcopy_b_{r}.gcode", f"umtdest{r}"
+    upload("", a, SIZE_A)
+    upload("", b, SIZE_B)
+    mkdir(dest)
+    with created_lock:
+        created_files.extend([f"{dest}/{a}", f"{dest}/{b}"])
+    return {"a": a, "b": b, "dest": dest}
+
+
+def build_user_fixture():
+    """A group with only STATUS and SETTINGS_READ, a readonly user and a user in that group."""
+    r = uuid.uuid4().hex[:8]
+    fx = {"group": None, "users": []}
+    try:
+        fx["group"] = f"umtnofiles{r}"
+        api("POST", "/api/access/groups", {"key": fx["group"], "name": fx["group"], "description": "umt probe",
+                                           "permissions": ["STATUS", "SETTINGS_READ"], "subgroups": [],
+                                           "default": False})
+        ro = (f"umtro{r}", secrets.token_urlsafe(16))
+        api("POST", "/api/access/users", {"name": ro[0], "password": ro[1], "active": True, "groups": ["readonly"]})
+        fx["users"].append(ro[0])
+        nf = (f"umtnf{r}", secrets.token_urlsafe(16))
+        api("POST", "/api/access/users", {"name": nf[0], "password": nf[1], "active": True, "groups": [fx["group"]]})
+        fx["users"].append(nf[0])
+    except Exception:
+        remove_users(fx)
+        raise
+    fx["ro"], fx["nf"] = ro, nf
+    return fx
+
+
+def remove_users(fx):
+    if not fx:
+        return
+    for user in fx["users"]:
+        try:
+            api("DELETE", f"/api/access/users/{user}")
+        except Exception as exc:
+            CLEANUP_FAILS.append(f"user delete {type(exc).__name__}")
+    if fx["group"]:
+        try:
+            api("DELETE", f"/api/access/groups/{fx['group']}")
+        except Exception as exc:
+            CLEANUP_FAILS.append(f"group delete {type(exc).__name__}")
+
+
+def build_server_jobs(sd, cm, users):
+    jobs = [(10, "10 drag and drop", job_drop)]
+    if sd is not None:
+        jobs.append((11, "11 SD storage", partial(job_sd_storage, sd=sd)))
+    if cm is not None:
+        jobs.append((12, "12 copy and move", partial(job_copy_move, a=cm["a"], b=cm["b"], dest=cm["dest"])))
+    if users is not None:
+        jobs.append((13, "13 limited users", partial(job_limited_readonly, user=users["ro"][0], pw=users["ro"][1])))
+        jobs.append((13, "13 limited users", partial(job_limited_nofiles, user=users["nf"][0], pw=users["nf"][1])))
+    return jobs
+
+
+def run_server_checks(wanted):
+    """Builds only the fixtures a wanted check needs, runs the jobs, and removes what it built."""
+    def want(num):
+        return wanted is None or num in wanted
+
+    sd = build_sd_fixture() if want(11) else None
+    try:
+        cm = build_copymove_fixture() if want(12) else None
+        users = build_user_fixture() if want(13) else None
+        try:
+            jobs = [j for j in build_server_jobs(sd, cm, users) if want(j[0])]
+            if not jobs:
+                return []
+            # One worker: a refresh from one job re-renders rows and clears the selection of another.
+            with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as ex:
+                return list(ex.map(run_job, jobs))
+        finally:
+            remove_users(users)
+    finally:
+        remove_sd(sd)
+
+
 # ---------- driver ----------
 
 _WORKER = __import__("threading").local()
@@ -902,7 +1329,7 @@ def run_job(job):
     try:
         fn(rec, worker_browser())
     except Exception as exc:
-        rec.fails.append(f"exception {type(exc).__name__}: {str(exc)[:300]}")
+        rec.fails.append(f"exception {type(exc).__name__}: {' '.join(str(exc).split())[:300]}")
     rec.elapsed = time.time() - t0
     rec.errors = list(PROC_ERRORS)
     return rec
@@ -941,9 +1368,10 @@ def build_jobs():
     ]
 
 
-CHECK_ORDER = [1, 2, 3, 4, 5, 6, 7, 9, 8]
+CHECK_ORDER = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 8]
 CHECK_NAMES = {1: "1 panel", 2: "2 fill horizontal", 3: "3 fill vertical", 4: "4 hide pattern",
-               5: "5 remember view", 6: "6 columns", 7: "7 files icon", 8: "8 no errors", 9: "9 live apply"}
+               5: "5 remember view", 6: "6 columns", 7: "7 files icon", 8: "8 no errors", 9: "9 live apply",
+               10: "10 drag and drop", 11: "11 SD storage", 12: "12 copy and move", 13: "13 limited users"}
 
 
 def main():
@@ -961,6 +1389,7 @@ def main():
         jobs = [j for j in build_jobs() if wanted is None or j[0] in wanted]
         with ProcessPoolExecutor(max_workers=WORKERS, mp_context=get_context("spawn")) as ex:
             results = list(ex.map(run_job, jobs))
+        results += run_server_checks(wanted)
         ALL_ERRORS.extend(err for rec in results for err in rec.errors)
         by_num = {}
         for rec in results:
@@ -972,6 +1401,9 @@ def main():
                 rec8 = Rec(8, CHECK_NAMES[8])
                 rec8.ok(not ALL_ERRORS, f"{len(ALL_ERRORS)} error(s): {ALL_ERRORS[:3]}")
                 by_num[8] = [rec8]
+            if num in SKIPPED:
+                print(skip_line(SKIPPED[num]), flush=True)
+                continue
             if num not in by_num:
                 continue
             recs = by_num[num]
@@ -1000,7 +1432,9 @@ def main():
             except Exception:
                 pass
         print(f"TIME total {time.time() - T0:.1f}s", flush=True)
-    return failures
+    for err in CLEANUP_FAILS:
+        print(f"FAIL cleanup {err}", flush=True)
+    return failures + len(CLEANUP_FAILS)
 
 
 if __name__ == "__main__":
