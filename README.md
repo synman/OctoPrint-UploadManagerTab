@@ -78,15 +78,17 @@ playwright install chromium
 UMT_BASE=http://127.0.0.1:5000 UMT_RIG=<folder holding an apikey file> python3 tests/uploadmanagertab-probe.py
 ```
 
-`python3 -m pytest tests` runs the same probe with one result per check. It needs the same two variables
-and skips every test without them.
+`python3 -m pytest tests` runs the same probe with one result per check. It needs `pip install pytest` and
+the same two variables, and skips every test without them. It ignores `UMT_ONLY` and runs every check. A part
+the OctoPrint under test cannot run, such as the storage selector on 1.11, shows as a warning.
 
 - `UMT_BASE` is the URL of the OctoPrint instance under test.
 - `UMT_RIG` is the folder that holds a text file named `apikey` with that instance's API key.
 - The probe creates test files and folders, changes settings and restores them, so point it at a test instance, never a printer in use.
 - `UMT_ONLY` (optional) is a comma list of check numbers to run.
 
-The probe prints one PASS or FAIL line per check and exits non-zero on any FAIL.
+The probe prints one PASS, FAIL or SKIP line per check, plus a SKIP line for each part it could not run, and
+exits non-zero on any FAIL.
 
 Checks 10 to 13 change files or users on the rig, so they run after checks 1 to 9.
 

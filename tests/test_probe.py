@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -45,5 +46,8 @@ def test_check(probe, num):
 
 def test_exit_code_and_no_fail_lines(probe):
     code, lines, stderr = probe
+    for line in lines:
+        if line.startswith("SKIP"):
+            warnings.warn(line)
     fails = [line for line in lines if line.startswith("FAIL")]
     assert code == 0 and not fails, f"exit code {code}; FAIL lines: {fails}; stderr tail: {stderr[-500:]}"
