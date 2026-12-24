@@ -22,7 +22,7 @@ Here are some of Upload Manager Tab's capabilities:
 
 ## Prerequisites
 
-- OctoPrint 1.11.0 or newer. Tested on 1.11.8 and 2.0.0rc5 (proof: `tests/uploadmanagertab-probe.py` run on each). Other versions are expected to work but are not tested.
+- OctoPrint 1.11.0 or newer. Tested on 1.11.0, 1.11.8, 2.0.0rc5 and 2.0.3 (proof: `tests/uploadmanagertab-probe.py` run on each). Other versions are expected to work but are not tested.
 - The bundled **Upload Manager** plugin enabled (it ships with OctoPrint).
 
 ## Install
@@ -64,6 +64,7 @@ octoprint_uploadmanagertab/   the plugin package
 docs/                         operator, install, troubleshooting and glossary guides
 docs/images/                  screenshots used in this file
 tests/uploadmanagertab-probe.py   live browser probe (development only)
+tests/test_probe.py           pytest wrapper for the probe, one test per check
 pyproject.toml, setup.py, MANIFEST.in   packaging
 ```
 
@@ -76,6 +77,9 @@ pip install playwright
 playwright install chromium
 UMT_BASE=http://127.0.0.1:5000 UMT_RIG=<folder holding an apikey file> python3 tests/uploadmanagertab-probe.py
 ```
+
+`python3 -m pytest tests` runs the same probe with one result per check. It needs the same two variables
+and skips every test without them.
 
 - `UMT_BASE` is the URL of the OctoPrint instance under test.
 - `UMT_RIG` is the folder that holds a text file named `apikey` with that instance's API key.

@@ -4,7 +4,7 @@ Use this guide to install, check, upgrade and remove the Upload Manager Tab plug
 
 ## Prerequisites
 
-- OctoPrint 1.11.0 or newer. Tested on 1.11.8 and 2.0.0rc5. Other versions are expected to work but are not tested.
+- OctoPrint 1.11.0 or newer. Tested on 1.11.0, 1.11.8, 2.0.0rc5 and 2.0.3. Other versions are expected to work but are not tested.
 - The bundled **Upload Manager** plugin enabled. It ships with OctoPrint. This plugin moves its window
   into a tab, so without it the tab stays empty.
 - The OctoPrint host can reach `github.com` to download the plugin.
