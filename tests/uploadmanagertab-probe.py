@@ -715,11 +715,11 @@ def job_restore_empty_list(rec, browser, then):
         rec.ok(wait_path(p, "umtdir"), "an empty first list lost the saved folder")
         rec.ok(click_back(p), "Back did not return to root")
     # one more list, after the page's own second one has settled; eval waits until the page has taken it in
-    p.wait_js(f"() => {VM_JS}.files._otherRequestInProgress === undefined")
+    rec.ok(p.wait_js(f"() => {VM_JS}.files._otherRequestInProgress === undefined"), "the second list never settled")
     rec.ok(view() == home, f"after {then}, the second list left the user at {view()}")
     if then in second:
         rec.ok(stored_obj(p).get("path") == "umtdir", f"after {then}, the saved view was written over: {stored_obj(p)}")
-    p.eval(f"() => new Promise(done => {{ {VM_JS}.files.requestData().always(() => done()); }})")
+    p.eval(f"() => new Promise(done => {{ {VM_JS}.files.requestData().always(() => done()); setTimeout(done, 20000); }})")
     rec.ok(p.eval(f"() => ['local', 'sdcard'].every(k => {VM_JS}.files.itemsForStorage(k).length > 0)"),
            "the third list was not the full one")
     p.page.wait_for_timeout(300)  # negative assertion: a short settle is enough
