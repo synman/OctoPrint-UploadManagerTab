@@ -677,32 +677,53 @@ def job_restore_sdcard(rec, browser):
     p.close()
 
 
-def job_restore_empty_list(rec, browser, moves):
-    """OctoPrint 2.0 sends an empty local list when it fails to read the uploads. The saved folder opens with the
-    next full list, unless the user has picked another storage by then."""
+def job_restore_empty_list(rec, browser, then):
+    """OctoPrint 2.0 sends an empty local list when it fails to read the uploads. The page asks once more by itself
+    and opens the saved folder then. It does not when the user has moved or turned the setting off meanwhile, and a
+    list that comes after the second one never moves the user."""
     if not MULTI:
-        rec.skip("an empty first list does not lose the saved folder (1.11 sends an error instead)")
+        rec.skip(f"an empty first list, then {then} (1.11 sends an error instead)")
         return
-    p = P(browser, seed={"path": "umtdir", "storage": "local", "listStyle": "mixed"})
-    p.cfg["listing"] = lambda data: add_sdcard({**data, "local": {**data["local"], "files": []}})
+    # "still empty" saves a storage that shows up later, like a printer that is not connected yet
+    storage = "sdcard" if then == "still empty" else "local"
+    p = P(browser, seed={"path": "umtdir", "storage": storage, "listStyle": "mixed"})
+
+    def empty(data):
+        return {**data, "local": {**data["local"], "files": []}}
+
+    def first(data):
+        p.cfg["hold"] = True  # the page's next request waits until release()
+        return empty(data)
+
+    def view():
+        return p.eval(f"() => {VM_JS}.currentStorage() + ':' + ({VM_JS}.currentPath() || '')")
+
+    p.cfg["listing"] = first
     p.start(rows=False)
-    rec.ok(p.wait_js(f"() => {VM_JS}.files.availableStorages().includes('sdcard')"), "the empty list did not arrive")
-    rec.ok(cur_path(p) == "" and stored_obj(p).get("path") == "umtdir", f"after the empty list: {cur_path(p)!r}, {stored_obj(p)}")
-    if moves:
-        p.eval(f"() => {VM_JS}.currentStorage('sdcard')")
-        rec.ok(stored_obj(p).get("storage") == "sdcard", f"a storage picked after an empty list is not stored: {stored_obj(p)}")
+    rec.ok(p.wait_held(), "the page did not ask again after an empty list")
+    rec.ok(view() == "local:" and stored_obj(p).get("path") == "umtdir", f"after the empty list: {view()}, {stored_obj(p)}")
+    if then == "the user moved":
+        p.eval(f"() => {{ {VM_JS}.currentStorage('sdcard'); {VM_JS}.currentStorage('local'); }}")
+    if then == "the setting went off":
+        set_live(p, "remember_view", False)
     p.cfg["listing"] = add_sdcard
-    p.eval("() => { ko.dataFor(document.getElementById('files_wrapper')).requestData({force: true}); }")
-    if moves:
-        rec.ok(p.wait_js(f"() => {VM_JS}.files.itemsForStorage('local').length > 0"), "the full list did not arrive")
-        now = p.eval(f"() => {VM_JS}.currentStorage() + ':' + ({VM_JS}.currentPath() || '')")
-        rec.ok(now == "sdcard:", f"the full list moved the user to {now!r}")
-    else:
+    p.release(transform=empty if then == "still empty" else add_sdcard)
+    if then == "a full list":
         rec.ok(wait_path(p, "umtdir"), "an empty first list lost the saved folder")
         rec.ok(click_back(p), "Back did not return to root")
-        refresh(p)
-        p.page.wait_for_timeout(300)  # negative assertion: a short settle is enough
-        rec.ok(cur_path(p) == "", f"a later listing update moved the user to {cur_path(p)!r}")
+    # one more list, after the page's own second one has settled
+    p.wait_js(f"() => {VM_JS}.files._otherRequestInProgress === undefined")
+    p.eval(f"() => {{ {VM_JS}.files.requestData(); }}")
+    rec.ok(p.wait_js(f"() => {VM_JS}.files.availableStorages().includes('sdcard')"
+                     f" && {VM_JS}.files.itemsForStorage('local').length > 0"), "the full list did not arrive")
+    p.page.wait_for_timeout(300)  # negative assertion: a short settle is enough
+    rec.ok(view() == "local:", f"after {then}, a list moved the user to {view()}")
+    if then == "the setting went off":
+        rec.ok(stored_view(p) is None, f"view stored with the setting off: {stored_obj(p)}")
+    else:
+        rec.ok(enter_folder(p, "umtdir"), "navigation after an empty first list did not open")
+        now = stored_obj(p)
+        rec.ok((now.get("storage"), now.get("path")) == ("local", "umtdir"), f"that navigation was not stored: {now}")
     p.close()
 
 
@@ -1408,8 +1429,10 @@ def build_jobs():
         (5, "5 remember view", job_restore_dispose),
         (5, "5 remember view", job_restore_gone),
         (5, "5 remember view", job_restore_sdcard),
-        (5, "5 remember view", partial(job_restore_empty_list, moves=False)),
-        (5, "5 remember view", partial(job_restore_empty_list, moves=True)),
+        (5, "5 remember view", partial(job_restore_empty_list, then="a full list")),
+        (5, "5 remember view", partial(job_restore_empty_list, then="still empty")),
+        (5, "5 remember view", partial(job_restore_empty_list, then="the user moved")),
+        (5, "5 remember view", partial(job_restore_empty_list, then="the setting went off")),
         (5, "5 remember view", partial(job_unavailable_storage, path="umtdir")),
         (5, "5 remember view", partial(job_unavailable_storage, path="")),
         (5, "5 remember view", job_restore_basic),

@@ -198,23 +198,35 @@ $(function () {
                 storage: typeof saved.storage === "string" ? saved.storage : "local"
             };
 
-            // Applied to the first loaded listing. OctoPrint 2.0 sends an empty list, not an error, when it
-            // cannot read the uploads, so an empty list does not say that the folder is gone: the view is
-            // applied again to the next one, unless the user has picked another storage since.
-            var emptyStorage = null;
-            function applied() {
-                if (!isLoaded()) return false;
-                if (emptyStorage && manager.currentStorage() !== emptyStorage) return true;
+            // Applied to the first loaded listing.
+            function settle() {
                 applyView(view);
                 state = "settled";
-                if (!multiStorage) return true;
-                emptyStorage = manager.currentStorage();
-                return manager.files.itemsForStorage(emptyStorage).length > 0;
+                if (multiStorage && !manager.files.itemsForStorage(manager.currentStorage()).length) askOnceMore();
             }
 
-            if (applied()) return;
+            // OctoPrint 2.0 sends an empty list, not an error, when it cannot read the uploads, so an empty list
+            // does not say that the saved folder is gone. The list is asked for once more, and never again. By
+            // then the user may have moved or turned the setting off: both change the stored view, so the saved
+            // one is applied again only when it is still the stored one.
+            function askOnceMore() {
+                setTimeout(function () { // the first request still counts as running until this turn ends
+                    $.when(manager.files.requestData()).always(function () {
+                        if (JSON.stringify(readView()) === JSON.stringify(saved)) applyView(view);
+                    });
+                }, 0);
+            }
+
+            if (isLoaded()) {
+                settle();
+                return;
+            }
+
+            // Not loaded yet: wait for the first loaded listing, then settle and never listen again.
             var sub = listing().subscribe(function () {
-                if (applied()) sub.dispose();
+                if (!isLoaded()) return;
+                sub.dispose();
+                settle();
             });
         }
 
