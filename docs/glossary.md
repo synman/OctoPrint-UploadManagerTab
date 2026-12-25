@@ -14,7 +14,14 @@ This plugin. Its name in OctoPrint's Plugin Manager and in Settings. The tab in 
 OctoPrint's panel of files in the sidebar. This plugin changes only its folder icon, which switches to the tab.
 
 **Copy dialog**
-The dialog used to copy a file. It is not changed by this plugin.
+The dialog used to copy or move files. It is not changed by this plugin.
+
+**Progress box**
+The small window titled **Copying**, **Moving** or **Deleting** that counts through the files. This plugin closes it when every file
+worked.
+
+**Thumbnail**
+A small preview picture of a print file. OctoPrint 2.0 can refresh them from the tab.
 
 **Storage**
 Where a file lives: OctoPrint's own local storage or the printer's SD card. OctoPrint 2.0 lets you choose it in the
@@ -54,6 +61,13 @@ Reloading a web page while ignoring the browser's saved copy.
 
 **Browser console**
 The browser's developer panel that shows page errors. Open it with F12.
+
+**jQuery, Bootstrap, Knockout**
+Browser code that OctoPrint's page is built with. They come with OctoPrint.
+
+**setuptools, pytest, Playwright, Chromium**
+Tools for building and testing this plugin. Setuptools builds it, pytest runs the tests, and Playwright drives the
+Chromium browser.
 
 **Release**
 A numbered version of this plugin published on GitHub. Software Update looks here.

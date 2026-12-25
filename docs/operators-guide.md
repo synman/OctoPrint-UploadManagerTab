@@ -25,8 +25,23 @@ Apart from its folder icon, the Files panel works as before. So does the copy di
 2. Or, from any other tab, click the folder icon in the Files panel. That icon switches to this tab. It does
    nothing while this tab is showing, and the **Files panel icon** setting decides whether it grays or hides.
 
-Printing and file actions are OctoPrint's own. The plugin changes only where the window is
-shown.
+Printing and file actions are OctoPrint's own. The plugin changes where the window is shown, and when the
+progress box closes.
+
+## Copy, move or delete several files
+
+1. Select the files. Click the first one, then hold Shift and click the last one.
+2. Click **Copy to...** or **Move to...**, pick the folder and click **Continue**. Or click **Remove...** and then
+   **Proceed** in the **Are you sure?** box.
+3. A progress box counts through the files.
+4. When every file worked, the box closes by itself. With only a few small files it is gone in a blink.
+5. If a file failed, the box stays open with a red bar and a line that names the file. Scroll the list if you do not see
+   the line. Then click **Close**.
+
+There is no setting for this. A single file works as it always did: OctoPrint 2.0 closes the box itself, and OctoPrint
+1.11 shows none. After **Refresh thumbnails** on several files, which only OctoPrint 2.0 has, the box waits for
+**Close**.
+(proof: check 14 in `tests/uploadmanagertab-probe.py`)
 
 ## The eight settings
 
@@ -68,4 +83,5 @@ at once, with no reload or restart. **Save** keeps it, and **Close** without sav
 
 1. Open the **Upload Manager** tab. The file list should load inside the tab, not in a pop-up.
 2. Turn **Show Size column** off in Settings. The Size column disappears at once. Turn it back on.
-3. If a check fails, go to [troubleshooting.md](troubleshooting.md).
+3. Delete two test files at once. The progress box closes by itself when both are gone.
+4. If a check fails, go to [troubleshooting.md](troubleshooting.md).

@@ -30,6 +30,28 @@ user is a user in OctoPrint's **users** group. This is OctoPrint behaviour, not 
 **Fix.** An admin adds the account to the **users** group in OctoPrint's access control. Then log in again.
 Remove also needs at least one file selected.
 
+## The progress box stays open after a copy, move or delete
+
+**Cause.** The box closes by itself only when every file worked. When a file failed, it stays open so you can read
+which one, with a line such as `Deletion of local:part2.gcode failed: ...`. After **Refresh thumbnails** on several
+files, which only OctoPrint 2.0 has, it waits for you.
+
+**Fix.**
+
+1. Scroll the list in the box to the line that says `failed`, then click **Close**. Fix what it names and try that file again.
+2. If no line says `failed`, check the plugin is version 0.1.2 or newer in **Settings > Plugin Manager**, then do a hard
+   reload of the page.
+3. If the box still waits, your OctoPrint may have changed the part this plugin relies on. Report it with your
+   OctoPrint version. **Close** still works.
+
+## Proceed does nothing, and the files are still there
+
+**Cause.** The file list was refreshed while the **Are you sure?** box was open, for example because a file was uploaded.
+OctoPrint then forgets which files you selected, and deletes nothing, with no message. This is OctoPrint's behaviour,
+seen on 2.0.3, not this plugin's.
+
+**Fix.** Select the files again, click **Remove...** and confirm.
+
 ## `@eaDir` still shows in the list
 
 **Cause.** The **Hide by pattern** setting has been changed or cleared, or the name you see is not a match.

@@ -17,6 +17,12 @@ dynamic = [
     "license",
 ]
 
+[project.optional-dependencies]
+test = [
+    "playwright",
+    "pytest",
+]
+
 [project.entry-points."octoprint.plugin"]
 uploadmanagertab = "octoprint_uploadmanagertab"
 
