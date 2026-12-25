@@ -115,6 +115,50 @@ $(function () {
             };
         }
 
+        // OctoPrint leaves its progress box open after a copy, move or delete of several files, also when
+        // every file worked. This closes it then. With a failed file it stays open and says which one.
+        // Both functions are private to OctoPrint, so when one is missing nothing is changed.
+        function closeProgressBox() {
+            var bulkAction = manager._bulkAction;
+            if (typeof bulkAction !== "function" || typeof window.showProgressModal !== "function") return;
+
+            manager._bulkAction = function (callback) {
+                // A thumbnail refresh shares the box and keeps OctoPrint's own behaviour.
+                if (manager.refreshingThumbnails && manager.refreshingThumbnails()) {
+                    return bulkAction.apply(this, arguments);
+                }
+
+                var failed = false;
+                var box;
+                var args = Array.prototype.slice.call(arguments);
+                args[0] = function (file) {
+                    return callback(file).fail(function () {
+                        failed = true;
+                    });
+                };
+
+                // The box is only handed out by the call that opens it, so that call is watched, once.
+                var show = window.showProgressModal;
+                window.showProgressModal = function () {
+                    box = show.apply(this, arguments);
+                    return box;
+                };
+                var promise;
+                try {
+                    promise = bulkAction.apply(this, args);
+                } finally {
+                    window.showProgressModal = show;
+                }
+
+                if (box && promise) {
+                    promise.done(function () {
+                        if (!failed) box.modal("hide");
+                    });
+                }
+                return promise;
+            };
+        }
+
         // Re-run the current folder with the current storage (2.0) or without one (1.11).
         function reapply() {
             if (multiStorage) {
@@ -256,6 +300,7 @@ $(function () {
             };
 
             installFilter();
+            closeProgressBox();
             applyColumns();
             applyHorizontal();
             applyVertical();

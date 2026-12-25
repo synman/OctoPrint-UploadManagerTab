@@ -981,7 +981,7 @@ def job_live_apply(rec, browser):
     p.close()
 
 
-# ---------- checks 10 to 13: they change files or users, so they run after checks 1 to 9 ----------
+# ---------- checks 10 to 14: they change files or users, so they run after checks 1 to 9 ----------
 
 SIZE_A, SIZE_B = 64, 200
 SD_DIR = os.path.join(RIG, "basedir", "virtualSd")
@@ -1021,9 +1021,11 @@ ROWS = (f"[...document.querySelectorAll('{DIALOG} tbody tr')].map(tr => ko.dataF
         ".filter(d => d && d.origin !== undefined).map(d => ({name: d.name, origin: d.origin}))")
 
 
-def wait_api(cond, timeout=30.0):
+def wait_api(cond, timeout=30.0, p=None):
     """Polls the server's own answer until cond holds. Gives up only on an answer asked for after the timeout,
-    because a busy server can take longer than that to send one from before the change."""
+    because a busy server can take longer than that to send one from before the change.
+    Give p when the page made the change. P._route passes on each request the page makes, and it cannot run while
+    this process sleeps, so the page's own copy, move or delete could wait here and never reach the server."""
     deadline = time.time() + timeout
     while True:
         asked = time.time()
@@ -1031,7 +1033,10 @@ def wait_api(cond, timeout=30.0):
             return True
         if asked > deadline:
             return False
-        time.sleep(0.25)
+        if p:
+            p.page.wait_for_timeout(250)
+        else:
+            time.sleep(0.25)
 
 
 def local_tree():
@@ -1140,7 +1145,7 @@ def transfer(rec, p, button, src, dest, done):
         rec.ok(False, f"{button}: {src} never stayed selected up to Continue, 5 tries")
         return
     rec.ok(p.wait_js(f"() => !$('{dialog}').is(':visible')"), f"{button}: dialog did not close after Continue")
-    rec.ok(wait_api(done), f"{button}: the server does not show the result")
+    rec.ok(wait_api(done, p=p), f"{button}: the server does not show the result")
     rec.ok(p.wait_js("() => document.querySelectorAll('.modal-backdrop').length === 0", timeout=20000),
            f"{button}: a modal backdrop is left after the progress dialog")
 
@@ -1240,6 +1245,95 @@ def job_copy_move(rec, browser, a, b, dest):
         rec.ok(wait_names(p, f"!n.includes({json.dumps(b)})", timeout=20000), "move: row still at root")
         rec.ok(enter_folder(p, dest), "move: destination folder did not open")
         rec.ok(wait_names(p, f"n.includes({json.dumps(b)})", timeout=20000), "move: row missing in the folder")
+    finally:
+        p.close()
+
+
+# Counts the progress boxes that open, because one that closes by itself can be gone before anyone looks.
+WATCH_BOX_JS = """() => { window.umtBoxes = 0; new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => {
+    if (n.querySelector && n.matches('.modal') && n.querySelector('.pre-output')) window.umtBoxes += 1; })))
+    .observe(document.body, {childList: true, subtree: true}); }"""
+BOX = "$('.modal:visible').filter((i, m) => $(m).find('.pre-output').length > 0)"
+PICKED_JS = f"(ns) => {VM_JS}.selectedFiles().map(f => f.name).sort().join() === ns.slice().sort().join()"
+
+
+# Selects the named rows. The clicks on rows are checks 11 and 12's job.
+PICK_JS = (f"(ns) => {{ const v = {VM_JS}; v.selectedFiles(v.listHelper.items().filter(f => ns.includes(f.name)));"
+           f" return ({PICKED_JS})(ns); }}")
+
+
+def bulk(p, button, names, dest=None):
+    """Picks the rows, clicks the button and goes on in the dialog it opens. Repeated up to 5 times, because a
+    listing refresh clears the selection and OctoPrint reads it again at the last click. Returns whether it ran."""
+    dialog = "#plugin_uploadmanager_copymove" if dest else ".modal:visible:has(.modal-footer .btn-danger)"
+    proceed = f"{dialog} [data-id='proceed']" if dest else f"{dialog} .btn-danger"
+    if not p.wait_js(f"(ns) => ns.every(n => {VM_JS}.listHelper.items().some(f => f.name === n))", names, 20000):
+        return False
+    for _ in range(5):
+        if not p.eval(PICK_JS, names):
+            continue
+        p.page.click(f"{DIALOG} [title='{button}']")
+        try:
+            p.page.wait_for_selector(proceed, state="visible", timeout=2000)
+        except Exception:
+            continue
+        if dest:
+            p.page.select_option(f"{dialog} [data-id='{DEST_SELECT}']", value="/" + dest)
+        if p.eval(f"([ns, b]) => ({PICKED_JS})(ns) && $(b).click().length > 0", [names, proceed]):
+            return True
+        p.eval("() => $('.modal.in').modal('hide')")
+        p.wait_js("() => document.querySelectorAll('.modal-backdrop').length === 0")
+    return False
+
+
+def job_progress_box(rec, browser, names, dest, user, pw):
+    """The box closes by itself when every file worked, and stays open and names the file when one failed."""
+    copied, moved, failing, single = names[0:2], names[2:4], names[4:6], names[6:7]
+    gone = "() => document.querySelectorAll('.modal-backdrop').length === 0"
+    p = P(browser)
+    try:
+        login(p, user, pw)  # Remove needs a member of the users group
+        p.start()
+        p.eval(WATCH_BOX_JS)
+
+        def closes(label, ran, done, boxes):
+            rec.ok(ran, f"{label}: the files never stayed selected, 5 tries")
+            rec.ok(wait_api(done, p=p), f"{label}: the server does not show the result")
+            rec.ok(p.wait_js(f"(n) => window.umtBoxes === n", boxes), f"{label}: expected {boxes} progress boxes so far, "
+                   f"saw {p.eval('() => window.umtBoxes')}")
+            rec.ok(p.wait_js(gone), f"{label}: the progress box did not close by itself")
+            p.eval(f"() => {BOX}.modal('hide')")  # so a failure here does not block the next step
+
+        def stays(label, ran, boxes, text):
+            rec.ok(ran, f"{label}: the files never stayed selected, 5 tries")
+            rec.ok(p.wait_js(f"(n) => window.umtBoxes === n && {BOX}.find('.modal-footer button:enabled').length === 1",
+                             boxes, 20000), f"{label}: no finished progress box")
+            p.page.wait_for_timeout(500)  # the box must still be there after it could have closed
+            rec.ok(text in p.eval(f"() => {BOX}.find('.pre-output').text()"), f"{label}: the box is gone or lacks {text!r}")
+            p.eval(f"() => {BOX}.find('.modal-footer button').click()")
+            rec.ok(p.wait_js(gone), f"{label}: Close did not close the box")
+
+        there = lambda ns, folder="": set(folder + n for n in ns) <= set(local_tree())
+        closes("copy two files", bulk(p, "Copy to...", copied, dest), lambda: there(copied, dest + "/"), 1)
+        closes("move two files", bulk(p, "Move to...", moved, dest),
+               lambda: there(moved, dest + "/") and not set(moved) & set(local_tree()), 2)
+        closes("delete two files", bulk(p, "Remove...", copied), lambda: not set(copied) & set(local_tree()), 3)
+
+        def refuse(route):
+            if route.request.method == "DELETE":
+                return route.fulfill(status=409, content_type="application/json", body='{"error": "umt refused"}')
+            return route.fallback()
+        p.page.route(f"**/api/files/local/{failing[0]}", refuse)
+        stays("delete with one failure", bulk(p, "Remove...", failing), 4, f"Deletion of local:{failing[0]} failed")
+        rec.ok(there(failing[:1]) and not there(failing[1:]), "delete with one failure: the wrong files are left")
+        p.page.unroute(f"**/api/files/local/{failing[0]}")
+
+        # 1.11 opens no box for one file, 2.0 opens one and closes it itself
+        closes("delete one file", bulk(p, "Remove...", single), lambda: not there(single), 5 if MULTI else 4)
+        if MULTI:
+            # one page step, because a listing refresh clears the selection
+            ran = p.wait_js(f"(ns) => ({PICK_JS})(ns) && ({VM_JS}.refreshThumbnails(), true)", names[7:9])
+            stays("refresh thumbnails", ran, 6, names[7])
     finally:
         p.close()
 
@@ -1347,6 +1441,21 @@ def build_copymove_fixture():
     return {"a": a, "b": b, "dest": dest}
 
 
+def build_box_fixture():
+    """Nine small root files, an empty folder and a user in the users group, for check 14."""
+    r = uuid.uuid4().hex[:8]
+    files, dest = [f"umtbox_{i}_{r}.gcode" for i in range(1, 10)], f"umtboxdir{r}"
+    for name in files:
+        upload("", name)
+    mkdir(dest)
+    with created_lock:
+        created_files.extend(f"{dest}/{name}" for name in files[:4])
+    user, pw = f"umtbox{r}", secrets.token_urlsafe(16)
+    undo.append((f"user {user}", partial(delete, f"/api/access/users/{user}")))
+    api("POST", "/api/access/users", {"name": user, "password": pw, "active": True, "groups": ["users"]})
+    return {"names": files, "dest": dest, "user": user, "pw": pw}
+
+
 def build_user_fixture():
     """A group with only STATUS and SETTINGS_READ, a readonly user and a user in that group."""
     r = uuid.uuid4().hex[:8]
@@ -1364,7 +1473,7 @@ def build_user_fixture():
     return fx
 
 
-def build_server_jobs(drop, sd, cm, users):
+def build_server_jobs(drop, sd, cm, users, box):
     jobs = []
     if drop is not None:
         jobs.append((10, "10 drag and drop", partial(job_drop, name=drop)))
@@ -1375,6 +1484,8 @@ def build_server_jobs(drop, sd, cm, users):
     if users is not None:
         jobs.append((13, "13 limited users", partial(job_limited_readonly, user=users["ro"][0], pw=users["ro"][1])))
         jobs.append((13, "13 limited users", partial(job_limited_nofiles, user=users["nf"][0], pw=users["nf"][1])))
+    if box is not None:
+        jobs.append((14, "14 progress box", partial(job_progress_box, **box)))
     return jobs
 
 
@@ -1389,7 +1500,8 @@ def run_server_checks(wanted):
     sd = build_sd_fixture() if want(11) else None
     cm = build_copymove_fixture() if want(12) else None
     users = build_user_fixture() if want(13) else None
-    jobs = build_server_jobs(drop, sd, cm, users)
+    box = build_box_fixture() if want(14) else None
+    jobs = build_server_jobs(drop, sd, cm, users, box)
     if not jobs:
         return []
     # One worker: a refresh from one job re-renders rows and clears the selection of another.
@@ -1469,10 +1581,11 @@ def build_jobs():
     ]
 
 
-CHECK_ORDER = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 8]
+CHECK_ORDER = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 8]
 CHECK_NAMES = {1: "1 panel", 2: "2 fill horizontal", 3: "3 fill vertical", 4: "4 hide pattern",
                5: "5 remember view", 6: "6 columns", 7: "7 files icon", 8: "8 no errors", 9: "9 live apply",
-               10: "10 drag and drop", 11: "11 SD storage", 12: "12 copy and move", 13: "13 limited users"}
+               10: "10 drag and drop", 11: "11 SD storage", 12: "12 copy and move", 13: "13 limited users",
+               14: "14 progress box"}
 
 
 def main():
@@ -1495,7 +1608,7 @@ def main():
         try:
             results += run_server_checks(wanted)
         except Exception as exc:
-            print(f"FAIL checks 10 to 13 did not run: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+            print(f"FAIL checks 10 to 14 did not run: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
             failures += 1
         ALL_ERRORS.extend(err for rec in results for err in rec.errors)
         empty = sum(rec.empty for rec in results)
