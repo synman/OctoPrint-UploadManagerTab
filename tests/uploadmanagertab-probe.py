@@ -13,11 +13,11 @@ the run and put back after it.
 Settings that change during a check go through the page's own observables. Requests the plugin
 does not need (webcam, third-party hosts) are aborted. Waits are on conditions, not on time.
 
-Output: one PASS or FAIL line per numbered check, SKIP lines for checks that do not apply, and
-TIME lines with each job's wall-clock time. Exits non-zero on any FAIL.
+Output: one PASS or FAIL line per numbered check, SKIP lines for checks that do not apply, a NOTE line when
+OctoPrint sent an empty file list, and TIME lines with each job's wall-clock time. Exits non-zero on any FAIL.
 
 Clean up: everything the probe makes is noted before it is made, and removed at the end, after an error
-and after Ctrl-C or SIGTERM. What was on the server before is never written over or removed.
+and after Ctrl-C, SIGTERM or a closed terminal. What was on the server before is never written over or removed.
 """
 import itertools
 import json
@@ -72,6 +72,7 @@ undo = []  # (label, call) for all else this run changes; run last first, after 
 CLEANUP_FAILS = []
 ALL_ERRORS = []
 PROC_ERRORS = []  # errors from the pages this worker process has closed; returned with each job
+PROC_EMPTY = []  # empty file lists this worker process asked for again; returned with each job
 
 
 # ---------- API ----------
@@ -158,10 +159,15 @@ def build_fixtures():
 def clean_up():
     """Removes the files and folders, then undoes the rest. One failure never stops the others."""
     def attempt(label, call):
-        try:
-            call()
-        except Exception as exc:
-            CLEANUP_FAILS.append(f"{label} {type(exc).__name__}: {exc}")
+        # OctoPrint can answer 500 or 409 while it still analyses a file, so a failure is tried again
+        for pause in (1, 3, None):
+            try:
+                return call()
+            except Exception as exc:
+                if pause is None:
+                    CLEANUP_FAILS.append(f"{label} {type(exc).__name__}: {exc}")
+                else:
+                    time.sleep(pause)
 
     with ThreadPoolExecutor(16) as ex:
         list(ex.map(lambda rel: attempt(rel, partial(remove, rel)), reversed(created_files)))
@@ -201,7 +207,9 @@ class P:
         url = route.request.url
         if not url.startswith(BASE) or "/webcam" in url:
             return route.abort()
-        if self.cfg["hold"] and FILES_LISTING.search(url):
+        if FILES_LISTING.search(url):
+            if not self.cfg["hold"]:
+                return self._listing(route)
             self.cfg["held"].append(route)
             return None
         if url == BASE + "/api/settings" and route.request.method == "GET":
@@ -210,6 +218,23 @@ class P:
             data.setdefault("plugins", {})["uploadmanagertab"] = {**DEFAULTS, **self.cfg["settings"]}
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
         return route.continue_()
+
+    def _listing(self, route, transform=None):
+        """Answers a file list request from the server, changed by transform when one is given.
+
+        OctoPrint 2.0 sends an empty local list, not an error, when a folder goes away while it reads the
+        uploads. Another job removes a folder, and every page would drop to the root. The fixtures are always
+        there, so an empty list is asked for again."""
+        for pause in (0.2, 1, None):
+            resp = route.fetch()
+            data = resp.json() if resp.status == 200 else {}
+            if pause is None or data.get("local", {}).get("files") != []:
+                break
+            PROC_EMPTY.append(route.request.url)
+            time.sleep(pause)
+        if transform is None:
+            return route.fulfill(response=resp)
+        return route.fulfill(status=200, content_type="application/json", body=json.dumps(transform(data)))
 
     def open_tab(self, rows=True):
         self.page.wait_for_selector(f'a[href="{TAB}"]', state="visible", timeout=60000)
@@ -245,11 +270,7 @@ class P:
         self.cfg["hold"] = False
         held, self.cfg["held"] = self.cfg["held"], []
         for route in held:
-            if transform is None:
-                route.continue_()
-            else:
-                data = transform(route.fetch().json())
-                route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+            self._listing(route, transform)
 
     def wait_js(self, expr, arg=None, timeout=8000):
         try:
@@ -263,6 +284,7 @@ class P:
 
     def close(self):
         PROC_ERRORS.extend(self.errs)
+        self.ctx.unroute_all(behavior="wait")  # a file list may still be on its way
         self.ctx.close()
 
 
@@ -462,6 +484,7 @@ class Rec:
         self.skips = []
         self.elapsed = 0.0
         self.errors = []
+        self.empty = 0
 
     def ok(self, cond, msg):
         if not cond:
@@ -943,13 +966,16 @@ ROWS = (f"[...document.querySelectorAll('{DIALOG} tbody tr')].map(tr => ko.dataF
 
 
 def wait_api(cond, timeout=30.0):
-    """Polls the server's own answer until cond holds or the timeout passes."""
+    """Polls the server's own answer until cond holds. Gives up only on an answer asked for after the timeout,
+    because a busy server can take longer than that to send one from before the change."""
     deadline = time.time() + timeout
-    while not cond():
-        if time.time() > deadline:
+    while True:
+        asked = time.time()
+        if cond():
+            return True
+        if asked > deadline:
             return False
         time.sleep(0.25)
-    return True
 
 
 def local_tree():
@@ -1029,25 +1055,28 @@ def login(p, user, pw):
 
 def transfer(rec, p, button, src, dest, done):
     """Copy or move one selected row to a folder through the dialog, then wait for the server to agree."""
-    # One step: select the row, click the button, the dialog visible within 2 s. Repeated up to 5 times.
+    dialog = "#plugin_uploadmanager_copymove"
+    # One step: select the row, click the button, pick the folder, click Continue. Repeated up to 5 times,
+    # because a listing refresh clears the selection, and the dialog reads it again on Continue.
     for _ in range(5):
         if not select_row(p, src, tries=1):
             continue
         p.page.click(f"{DIALOG} [title='{button}']")
         try:
-            p.page.wait_for_selector("#plugin_uploadmanager_copymove", state="visible", timeout=2000)
-            break
+            p.page.wait_for_selector(dialog, state="visible", timeout=2000)
         except Exception:
             continue
+        rec.ok(p.eval(f"() => $('{TAB}').is(':visible') && $('{dialog}').is(':visible')"),
+               f"{button}: dialog did not open over the docked tab")
+        p.page.select_option(f"{dialog} [data-id='{DEST_SELECT}']", value="/" + dest)
+        p.page.click(f"{dialog} [data-id='proceed']", trial=True)  # reachable by a real click
+        if p.eval(f"(n) => ({SELECTED_NAME_JS})(n) && $(\"{dialog} [data-id='proceed']\").click().length > 0", src):
+            break
+        p.eval(f"() => $('{dialog}').modal('hide')")
     else:
-        rec.ok(False, f"{button}: {src} never selected with the dialog opening, 5 tries")
+        rec.ok(False, f"{button}: {src} never stayed selected up to Continue, 5 tries")
         return
-    rec.ok(p.eval(f"() => $('{TAB}').is(':visible') && $('#plugin_uploadmanager_copymove').is(':visible')"),
-           f"{button}: dialog did not open over the docked tab")
-    p.page.select_option(f"#plugin_uploadmanager_copymove [data-id='{DEST_SELECT}']", value="/" + dest)
-    p.page.click("#plugin_uploadmanager_copymove [data-id='proceed']")
-    rec.ok(p.wait_js("() => !$('#plugin_uploadmanager_copymove').is(':visible')"),
-           f"{button}: dialog did not close after Continue")
+    rec.ok(p.wait_js(f"() => !$('{dialog}').is(':visible')"), f"{button}: dialog did not close after Continue")
     rec.ok(wait_api(done), f"{button}: the server does not show the result")
     rec.ok(p.wait_js("() => document.querySelectorAll('.modal-backdrop').length === 0", timeout=20000),
            f"{button}: a modal backdrop is left after the progress dialog")
@@ -1326,13 +1355,14 @@ def run_job(job):
     num, name, fn = job
     rec = Rec(num, name)
     t0 = time.time()
-    del PROC_ERRORS[:]
+    del PROC_ERRORS[:], PROC_EMPTY[:]
     try:
         fn(rec, worker_browser())
     except Exception as exc:
         rec.fails.append(f"exception {type(exc).__name__}: {' '.join(str(exc).split())[:300]}")
     rec.elapsed = time.time() - t0
     rec.errors = list(PROC_ERRORS)
+    rec.empty = len(PROC_EMPTY)
     return rec
 
 
@@ -1400,6 +1430,9 @@ def main():
             print(f"FAIL checks 10 to 13 did not run: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
             failures += 1
         ALL_ERRORS.extend(err for rec in results for err in rec.errors)
+        empty = sum(rec.empty for rec in results)
+        if empty:
+            print(f"NOTE OctoPrint sent an empty file list {empty} time(s), asked again", flush=True)
         by_num = {}
         for rec in results:
             by_num.setdefault(rec.num, []).append(rec)
@@ -1443,7 +1476,8 @@ def main():
     return failures + len(CLEANUP_FAILS)
 
 
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+# a closed terminal sends SIGHUP, which Windows does not have
+STOP_SIGNALS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
 
 
 def on_stop(_signum, _frame):

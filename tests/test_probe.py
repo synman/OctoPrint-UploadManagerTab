@@ -34,10 +34,10 @@ def probe():
     except BaseException as exc:
         proc.terminate()  # the probe removes what it made on SIGTERM; a kill would leave it on the server
         try:
-            out, err = proc.communicate(timeout=60)
+            out, err = proc.communicate(timeout=120)
         except subprocess.TimeoutExpired:
             proc.kill()
-            out, err = "", "the probe did not stop within 60 s of SIGTERM, so its files may still be on the server"
+            out, err = "", "the probe did not stop within 120 s of SIGTERM, so its files may still be on the server"
         if not isinstance(exc, subprocess.TimeoutExpired):
             raise
         out += f"\nFAIL harness took over {TIMEOUT} s"
