@@ -198,18 +198,23 @@ $(function () {
                 storage: typeof saved.storage === "string" ? saved.storage : "local"
             };
 
-            if (isLoaded()) {
+            // Applied to the first loaded listing. OctoPrint 2.0 sends an empty list, not an error, when it
+            // cannot read the uploads, so an empty list does not say that the folder is gone: the view is
+            // applied again to the next one, unless the user has picked another storage since.
+            var emptyStorage = null;
+            function applied() {
+                if (!isLoaded()) return false;
+                if (emptyStorage && manager.currentStorage() !== emptyStorage) return true;
                 applyView(view);
                 state = "settled";
-                return;
+                if (!multiStorage) return true;
+                emptyStorage = manager.currentStorage();
+                return manager.files.itemsForStorage(emptyStorage).length > 0;
             }
 
-            // Not loaded yet: wait for the first loaded listing, then apply once and never again.
+            if (applied()) return;
             var sub = listing().subscribe(function () {
-                if (!isLoaded()) return;
-                sub.dispose();
-                applyView(view);
-                state = "settled";
+                if (applied()) sub.dispose();
             });
         }
 

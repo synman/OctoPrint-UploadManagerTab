@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "OctoPrint-UploadManagerTab"
-version = "0.1.0"
+version = "0.1.1"
 description = "Shows OctoPrint's Upload Manager in a tab instead of a dialog"
 authors = [
     { name = "Shell M. Shrader", email = "shell@shellware.com" },
