@@ -1039,7 +1039,14 @@ def local_tree():
             if e.get("children"):
                 walk(e["children"], path + "/")
 
-    walk(api("GET", "/api/files/local?recursive=true")["files"], "")
+    # An empty answer is asked for again, for the reason P._listing gives. Taken as the truth, it would let the
+    # probe upload over a file that is already there.
+    for pause in (0.2, 1, None):
+        entries = api("GET", "/api/files/local?recursive=true")["files"]
+        if entries or pause is None:
+            break
+        time.sleep(pause)
+    walk(entries, "")
     return out
 
 
