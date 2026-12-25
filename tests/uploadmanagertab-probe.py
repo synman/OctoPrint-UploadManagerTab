@@ -684,12 +684,15 @@ def job_restore_empty_list(rec, browser, then):
     if not MULTI:
         rec.skip(f"an empty first list, then {then} (1.11 sends an error instead)")
         return
-    # "still empty" saves a storage that shows up later, like a printer that is not connected yet
-    storage = "sdcard" if then == "still empty" else "local"
+    # these two save a storage that shows up later, like a printer that is not connected yet
+    storage = "sdcard" if then in ("still empty", "the saved storage came empty") else "local"
     p = P(browser, seed={"path": "umtdir", "storage": storage, "listStyle": "mixed"})
 
     def empty(data):
         return {**data, "local": {**data["local"], "files": []}}
+
+    second = {"still empty": empty, "the saved storage came empty": lambda data: add_sdcard(empty(data))}
+    home = "sdcard:" if then == "the saved storage came empty" else "local:"
 
     def first(data):
         p.cfg["hold"] = True  # the page's next request waits until release()
@@ -707,23 +710,26 @@ def job_restore_empty_list(rec, browser, then):
     if then == "the setting went off":
         set_live(p, "remember_view", False)
     p.cfg["listing"] = add_sdcard
-    p.release(transform=empty if then == "still empty" else add_sdcard)
+    p.release(transform=second.get(then, add_sdcard))
     if then == "a full list":
         rec.ok(wait_path(p, "umtdir"), "an empty first list lost the saved folder")
         rec.ok(click_back(p), "Back did not return to root")
-    # one more list, after the page's own second one has settled
+    # one more list, after the page's own second one has settled; eval waits until the page has taken it in
     p.wait_js(f"() => {VM_JS}.files._otherRequestInProgress === undefined")
-    p.eval(f"() => {{ {VM_JS}.files.requestData(); }}")
-    rec.ok(p.wait_js(f"() => {VM_JS}.files.availableStorages().includes('sdcard')"
-                     f" && {VM_JS}.files.itemsForStorage('local').length > 0"), "the full list did not arrive")
+    rec.ok(view() == home, f"after {then}, the second list left the user at {view()}")
+    if then in second:
+        rec.ok(stored_obj(p).get("path") == "umtdir", f"after {then}, the saved view was written over: {stored_obj(p)}")
+    p.eval(f"() => new Promise(done => {{ {VM_JS}.files.requestData().always(() => done()); }})")
+    rec.ok(p.eval(f"() => ['local', 'sdcard'].every(k => {VM_JS}.files.itemsForStorage(k).length > 0)"),
+           "the third list was not the full one")
     p.page.wait_for_timeout(300)  # negative assertion: a short settle is enough
-    rec.ok(view() == "local:", f"after {then}, a list moved the user to {view()}")
+    rec.ok(view() == home, f"after {then}, a list moved the user to {view()}")
     if then == "the setting went off":
         rec.ok(stored_view(p) is None, f"view stored with the setting off: {stored_obj(p)}")
     else:
         rec.ok(enter_folder(p, "umtdir"), "navigation after an empty first list did not open")
         now = stored_obj(p)
-        rec.ok((now.get("storage"), now.get("path")) == ("local", "umtdir"), f"that navigation was not stored: {now}")
+        rec.ok((f"{now.get('storage')}:", now.get("path")) == (home, "umtdir"), f"that navigation was not stored: {now}")
     p.close()
 
 
@@ -1438,6 +1444,7 @@ def build_jobs():
         (5, "5 remember view", job_restore_sdcard),
         (5, "5 remember view", partial(job_restore_empty_list, then="a full list")),
         (5, "5 remember view", partial(job_restore_empty_list, then="still empty")),
+        (5, "5 remember view", partial(job_restore_empty_list, then="the saved storage came empty")),
         (5, "5 remember view", partial(job_restore_empty_list, then="the user moved")),
         (5, "5 remember view", partial(job_restore_empty_list, then="the setting went off")),
         (5, "5 remember view", partial(job_unavailable_storage, path="umtdir")),

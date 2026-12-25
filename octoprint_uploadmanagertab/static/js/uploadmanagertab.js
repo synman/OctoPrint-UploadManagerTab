@@ -198,10 +198,16 @@ $(function () {
                 storage: typeof saved.storage === "string" ? saved.storage : "local"
             };
 
-            // Applied to the first loaded listing.
-            function settle() {
+            // Restoring never writes the view: persist() waits for "settled".
+            function apply() {
+                state = "restoring";
                 applyView(view);
                 state = "settled";
+            }
+
+            // Applied to the first loaded listing.
+            function settle() {
+                apply();
                 if (multiStorage && !manager.files.itemsForStorage(manager.currentStorage()).length) askOnceMore();
             }
 
@@ -212,7 +218,7 @@ $(function () {
             function askOnceMore() {
                 setTimeout(function () { // the first request still counts as running until this turn ends
                     $.when(manager.files.requestData()).always(function () {
-                        if (JSON.stringify(readView()) === JSON.stringify(saved)) applyView(view);
+                        if (JSON.stringify(readView()) === JSON.stringify(saved)) apply();
                     });
                 }, 0);
             }
